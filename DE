@@ -1,0 +1,532 @@
+## =========================
+## CHUNK 0: Setup
+## =========================
+
+options(stringsAsFactors = FALSE)
+
+cat("R version / sessionInfo():\n")
+print(sessionInfo())
+
+## ---- Install missing packages (CRAN + Bioc) ----
+if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+
+cran_pkgs <- c("readxl", "openxlsx", "dplyr", "tibble", "stringr")
+for (p in cran_pkgs) {
+  if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+}
+
+bioc_pkgs <- c("edgeR", "AnnotationDbi", "org.Hs.eg.db")
+for (p in bioc_pkgs) {
+  if (!requireNamespace(p, quietly = TRUE)) BiocManager::install(p, ask = FALSE, update = FALSE)
+}
+
+## ---- Load libraries ----
+suppressPackageStartupMessages({
+  library(readxl)
+  library(openxlsx)
+  library(dplyr)
+  library(tibble)
+  library(stringr)
+  library(edgeR)
+  library(AnnotationDbi)
+  library(org.Hs.eg.db)
+})
+
+cat("\nLoaded packages OK ✅\n")
+
+## ---- Helper functions for consistent validation printing ----
+show_dim <- function(x, name = deparse(substitute(x))) {
+  cat(sprintf("\n[%s] dim: %s\n", name, paste(dim(x), collapse = " x ")))
+}
+
+show_head <- function(x, n = 3, m = 10, name = deparse(substitute(x))) {
+  cat(sprintf("\n[%s] preview (%d rows x %d cols):\n", name, n, m))    
+  print(utils::head(x, n)[, seq_len(min(m, ncol(x))), drop = FALSE])
+}
+
+show_vec <- function(v, n = 10, name = deparse(substitute(v))) {
+  cat(sprintf("\n[%s] length=%d. First %d values:\n", name, length(v), min(n, length(v))))
+  print(utils::head(v, n))
+}
+
+## ---- File existence check ----
+cat("\nFiles in working directory:\n")
+print(list.files())
+
+stopifnot(file.exists("data_mrna_seq_read_counts.txt"))
+stopifnot(file.exists("patients_split_by_target_gene_SNPs.xlsx"))
+
+cat("\nBoth input files found ✅\n")
+
+## =========================
+## CHUNK 1: Inspect raw counts file (preview only)
+## =========================
+
+# Fast preview read (does not load whole file into memory)
+counts_preview <- read.delim(
+  "data_mrna_seq_read_counts.txt",
+  header = TRUE,
+  sep = "\t",
+  nrows = 3,
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+
+show_dim(counts_preview, "counts_preview")
+show_head(counts_preview, n = 3, m = 10, name = "counts_preview")
+
+cat("\nColumn names (first 15):\n")
+print(colnames(counts_preview)[1:min(15, ncol(counts_preview))])
+
+cat("\nFirst-column name (should be gene ID / Entrez-like):\n")
+print(colnames(counts_preview)[1])
+
+cat("\nFirst-column values (first 3) — should look like Entrez numeric IDs:\n")
+print(counts_preview[[1]])
+
+cat("\nFirst 10 sample column headers (should look like TCGA IDs):\n")
+if (ncol(counts_preview) >= 2) {
+  print(colnames(counts_preview)[2:min(11, ncol(counts_preview))])
+} else {
+  cat("WARNING: counts_preview has <2 columns. File may not be tab-delimited or read correctly.\n")
+}
+
+## =========================
+## CHUNK 2: Patient matching
+## =========================
+
+# 1) Read Excel sheets
+sheets <- excel_sheets("patients_split_by_target_gene_SNPs.xlsx")
+cat("Excel sheets found:\n"); print(sheets)
+
+# Assume first = Group1 (mutation), second = Group2 (control)
+group1_df <- read_excel("patients_split_by_target_gene_SNPs.xlsx", sheet = sheets[1], col_names = TRUE)
+group2_df <- read_excel("patients_split_by_target_gene_SNPs.xlsx", sheet = sheets[2], col_names = TRUE)
+
+show_dim(group1_df, "group1_df")
+show_dim(group2_df, "group2_df")
+
+# 2) Extract TCGA IDs from Column Q (17)
+get_tcga_colQ <- function(df) {
+  if (ncol(df) < 17) stop("ERROR: Sheet has <17 columns; cannot access Column Q (17).")
+  ids <- df[[17]]
+  ids <- as.character(ids)
+  ids <- str_trim(ids)
+  ids <- ids[!is.na(ids) & ids != ""]
+  unique(ids)
+}
+
+g1_ids_raw <- get_tcga_colQ(group1_df)
+g2_ids_raw <- get_tcga_colQ(group2_df)
+
+show_vec(g1_ids_raw, n = 15, name = "g1_ids_raw (unique)")
+show_vec(g2_ids_raw, n = 15, name = "g2_ids_raw (unique)")
+
+cat("\nCounts:\n")
+cat("Group1 unique IDs:", length(g1_ids_raw), "\n")
+cat("Group2 unique IDs:", length(g2_ids_raw), "\n")
+
+# 3) Counts-file sample IDs from header (column names excluding first gene column)
+counts_header <- read.delim(
+  "data_mrna_seq_read_counts.txt",
+  header = TRUE,
+  sep = "\t",
+  nrows = 1,
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+counts_sample_ids <- colnames(counts_header)[-1]
+counts_sample_ids <- str_trim(counts_sample_ids)
+
+cat("\nCounts file sample columns:", length(counts_sample_ids), "\n")
+show_vec(counts_sample_ids, n = 15, name = "counts_sample_ids")
+
+# 4) Check duplicates inside each group (raw)
+dup_g1 <- g1_ids_raw[duplicated(g1_ids_raw)]
+dup_g2 <- g2_ids_raw[duplicated(g2_ids_raw)]
+cat("\nDuplicates within groups:\n")
+cat("Group1 duplicates:", length(dup_g1), "\n")
+if (length(dup_g1) > 0) print(head(dup_g1, 20))
+cat("Group2 duplicates:", length(dup_g2), "\n")
+if (length(dup_g2) > 0) print(head(dup_g2, 20))
+
+# 5) Check overlap between groups (should ideally be 0)
+g1_g2_overlap <- intersect(g1_ids_raw, g2_ids_raw)
+cat("\nOverlap between Group1 and Group2 IDs:", length(g1_g2_overlap), "\n")
+if (length(g1_g2_overlap) > 0) {
+  cat("Example overlapping IDs (first 20):\n")
+  print(head(g1_g2_overlap, 20))
+}
+
+# 6) Overlap with counts samples (exact match)
+g1_in_counts <- intersect(g1_ids_raw, counts_sample_ids)
+g2_in_counts <- intersect(g2_ids_raw, counts_sample_ids)
+
+cat("\nExact overlap with counts header:\n")
+cat("Group1 ∩ counts:", length(g1_in_counts), "\n")
+cat("Group2 ∩ counts:", length(g2_in_counts), "\n")
+
+cat("\nExample matches:\n")
+cat("Group1 matches (up to 15):\n"); print(head(g1_in_counts, 15))
+cat("Group2 matches (up to 15):\n"); print(head(g2_in_counts, 15))
+
+# 7) Flag if overlaps look suspiciously low
+if (length(g1_in_counts) < 5 || length(g2_in_counts) < 5) {
+  cat("\nWARNING: Very low overlap detected.\n")
+  cat("This may indicate TCGA IDs are in a different format (e.g., truncated vs full barcodes).\n")
+}
+
+# 8) Final matched samples + group factor (for later)
+final_samples <- c(g1_in_counts, g2_in_counts)
+final_group <- factor(c(rep("Group1_mut", length(g1_in_counts)),
+                        rep("Group2_ctrl", length(g2_in_counts))))
+
+cat("\nFinal matched sample count:", length(final_samples), "\n")
+cat("Final group table:\n")
+print(table(final_group))
+
+# Keep these objects for next steps:
+# group1_df, group2_df, g1_ids_raw, g2_ids_raw, counts_sample_ids, g1_in_counts, g2_in_counts, final_samples, final_group
+## =========================
+## CHUNK 3: Entrez → Symbol mapping
+## =========================
+
+# 1) Read only the gene ID column from counts file
+gene_id_df <- read.delim(
+  "data_mrna_seq_read_counts.txt",
+  header = TRUE,
+  sep = "\t",
+  check.names = FALSE,
+  stringsAsFactors = FALSE,
+  colClasses = c("character", rep("NULL", 518))
+)
+
+show_dim(gene_id_df, "gene_id_df")
+
+entrez_ids <- gene_id_df[[1]]
+entrez_ids <- as.character(entrez_ids)
+
+cat("\nTotal Entrez IDs in counts file:", length(entrez_ids), "\n")
+show_vec(entrez_ids, n = 10, name = "entrez_ids")
+
+# 2) Map Entrez → Hugo Symbol
+mapping_df <- AnnotationDbi::select(
+  org.Hs.eg.db,
+  keys = entrez_ids,
+  keytype = "ENTREZID",
+  columns = c("SYMBOL")
+)
+
+show_dim(mapping_df, "mapping_df")
+cat("\nExample Entrez → Symbol mappings:\n")
+print(head(mapping_df, 10))
+
+# 3) Mapping success statistics
+mapped_entrez <- unique(mapping_df$ENTREZID)
+mapped_symbols <- mapping_df %>% filter(!is.na(SYMBOL))
+
+cat("\nMapping summary:\n")
+cat("Total unique Entrez IDs:", length(unique(entrez_ids)), "\n")
+cat("Mapped Entrez IDs:", length(unique(mapped_entrez)), "\n")
+cat("Mapped with SYMBOL:", length(unique(mapped_symbols$ENTREZID)), "\n")
+cat("Unmapped Entrez IDs:", 
+    length(unique(entrez_ids)) - length(unique(mapped_symbols$ENTREZID)), "\n")
+
+# 4) Prepare target gene list (expand ranges)
+target_genes <- c(
+  "FSHB", "TSHB", "CGA", "LHB",
+  paste0("CGB", 1:8),
+  "CPHA2", "CPHB5",
+  "LHCGR", "TSHR", "FSHR",
+  paste0("RXFP", 1:3),
+  paste0("LGR", 4:6)
+)
+
+cat("\nTarget gene list:\n")
+print(target_genes)
+
+# 5) Check presence of target genes after mapping
+mapped_symbols_unique <- unique(mapped_symbols$SYMBOL)
+
+targets_present <- intersect(target_genes, mapped_symbols_unique)
+targets_missing <- setdiff(target_genes, mapped_symbols_unique)
+
+cat("\nTarget gene presence check:\n")
+cat("Target genes present:", length(targets_present), "\n")
+print(sort(targets_present))
+
+cat("\nTarget genes MISSING:", length(targets_missing), "\n")
+if (length(targets_missing) > 0) {
+  print(sort(targets_missing))
+}
+
+# 6) Hard stop if most targets missing
+if (length(targets_present) < length(target_genes) * 0.6) {
+  stop("ERROR: Majority of target genes missing after Entrez→Symbol mapping.")
+}
+
+cat("\nEntrez → Symbol mapping looks OK ✅\n")
+
+# Objects kept for next steps:
+# entrez_ids, mapping_df, mapped_symbols, target_genes
+## =========================
+## CHUNK 4b: Safe forensics + confirm objects exist
+## =========================
+
+cat("Does counts_final exist? ", exists("counts_final"), "\n")
+cat("Does final_group exist?  ", exists("final_group"), "\n")
+
+if (exists("counts_final")) {
+  cat("\ncounts_final dims:\n")
+  print(dim(counts_final))
+  cat("\nFirst 5 rownames (genes):\n")
+  print(head(rownames(counts_final), 5))
+} else {
+  cat("\ncounts_final is missing because CHUNK 4 crashed before saving it.\n")
+  cat("If so, we will re-run CHUNK 4 without the crashing part.\n")
+}
+
+# Recompute target list (same as before)
+target_genes <- c(
+  "FSHB", "TSHB", "CGA", "LHB",
+  paste0("CGB", 1:8),
+  "CPHA2", "CPHB5",
+  "LHCGR", "TSHR", "FSHR",
+  paste0("RXFP", 1:3),
+  paste0("LGR", 4:6)
+)
+
+missing_targets <- c("CGB4","CGB6","CPHA2","CPHB5")
+
+cat("\n--- Target presence check (in mapped symbols, from CHUNK 3) ---\n")
+if (exists("mapped_symbols")) {
+  mapped_symbols_unique <- unique(mapped_symbols$SYMBOL)
+  cat("Targets present after mapping:", length(intersect(target_genes, mapped_symbols_unique)), "\n")
+  cat("Missing after mapping:", length(setdiff(target_genes, mapped_symbols_unique)), "\n")
+  print(sort(setdiff(target_genes, mapped_symbols_unique)))
+} else {
+  cat("mapped_symbols not found in memory.\n")
+}
+
+cat("\n--- Target presence check (in FINAL matrix, if available) ---\n")
+if (exists("counts_final")) {
+  targets_in_matrix <- intersect(target_genes, rownames(counts_final))
+  targets_missing_matrix <- setdiff(target_genes, rownames(counts_final))
+  cat("Targets present in counts_final:", length(targets_in_matrix), "\n")
+  print(sort(targets_in_matrix))
+  cat("\nTargets missing in counts_final:", length(targets_missing_matrix), "\n")
+  if (length(targets_missing_matrix) > 0) print(sort(targets_missing_matrix))
+}
+
+cat("\n=== Safe forensics for missing targets (no crash) ===\n")
+
+# 1) Check if these missing targets are valid SYMBOL keys
+valid_syms <- keys(org.Hs.eg.db, keytype = "SYMBOL")
+is_valid <- missing_targets %in% valid_syms
+cat("\nAre missing targets valid SYMBOL keys?\n")
+print(data.frame(gene = missing_targets, valid_SYMBOL_key = is_valid))
+
+# 2) If not valid SYMBOL keys, try ALIAS lookup:
+# We ask: is "CGB4" an alias of some official gene symbol?
+valid_alias <- keys(org.Hs.eg.db, keytype = "ALIAS")
+alias_hits <- missing_targets[missing_targets %in% valid_alias]
+
+cat("\nMissing targets that ARE valid ALIAS keys:\n")
+print(alias_hits)
+
+if (length(alias_hits) > 0) {
+  alias_map <- AnnotationDbi::select(
+    org.Hs.eg.db,
+    keys = alias_hits,
+    keytype = "ALIAS",
+    columns = c("SYMBOL","ENTREZID")
+  )
+  cat("\nALIAS -> official SYMBOL mapping:\n")
+  print(alias_map)
+} else {
+  cat("\nNone of the missing targets are recognized as ALIAS keys either.\n")
+  cat("This strongly suggests these symbols are not in org.Hs.eg.db under those exact names.\n")
+}
+
+# 3) If we have mapped symbols from CHUNK 3, see if any "nearby" symbols exist (e.g., CGB variants)
+if (exists("mapped_symbols")) {
+  mapped_syms <- unique(mapped_symbols$SYMBOL)
+  cgb_like <- mapped_syms[str_detect(mapped_syms, "^CGB")]
+  cat("\nCGB-like symbols present in your dataset (first 30):\n")
+  print(head(sort(unique(cgb_like)), 30))
+}
+## =========================
+## CHUNK 5: edgeR DE (QL pipeline)
+## =========================
+
+stopifnot(exists("counts_final"), exists("final_group"))
+
+# Ensure sample order matches group order
+stopifnot(ncol(counts_final) == length(final_group))
+
+cat("counts_final dims (genes x samples):\n")
+print(dim(counts_final))
+cat("\nGroup counts:\n")
+print(table(final_group))
+
+# 1) Build DGEList
+y <- DGEList(counts = counts_final, group = final_group)
+
+cat("\nLibrary sizes summary (before filtering):\n")
+print(summary(y$samples$lib.size))
+
+# 2) Filter lowly expressed genes (recommended for edgeR)
+keep <- filterByExpr(y, group = final_group)
+cat("\nGenes before filterByExpr:", nrow(y), "\n")
+cat("Genes kept after filterByExpr:", sum(keep), "\n")
+
+y <- y[keep, , keep.lib.sizes = FALSE]
+
+# 3) Normalize
+y <- calcNormFactors(y)
+cat("\nNormalization factors (first 10):\n")
+print(head(y$samples$norm.factors, 10))
+
+# 4) Design matrix
+design <- model.matrix(~ final_group)
+cat("\nDesign matrix:\n")
+print(head(design))
+cat("\nDesign matrix columns:\n")
+print(colnames(design))
+
+# 5) Estimate dispersion
+y <- estimateDisp(y, design)
+cat("\nDispersion summary:\n")
+print(y$common.dispersion)
+cat("\nBCV (sqrt common dispersion):\n")
+print(sqrt(y$common.dispersion))
+
+# 6) Fit QL model + test Group1 vs Group2
+fit <- glmQLFit(y, design)
+
+# By default, coefficient for final_groupGroup2_ctrl compares Group2 vs Group1 (depending on factor reference).
+# We want logFC = Group1_mut - Group2_ctrl.
+# So we set reference explicitly:
+final_group2 <- relevel(final_group, ref = "Group2_ctrl")
+design2 <- model.matrix(~ final_group2)
+
+y2 <- DGEList(counts = counts_final, group = final_group2)
+keep2 <- filterByExpr(y2, group = final_group2)
+y2 <- y2[keep2, , keep.lib.sizes = FALSE]
+y2 <- calcNormFactors(y2)
+y2 <- estimateDisp(y2, design2)
+fit2 <- glmQLFit(y2, design2)
+
+cat("\nDesign2 columns (reference = Group2_ctrl):\n")
+print(colnames(design2))
+
+# Coef should now represent Group1_mut vs Group2_ctrl
+qlf <- glmQLFTest(fit2, coef = "final_group2Group1_mut")
+
+# 7) Preview results
+top <- topTags(qlf, n = 10)$table
+cat("\nTop 10 DE genes (preview):\n")
+print(top)
+
+cat("\nCHUNK 5 complete ✅ (next: full table + target gene table + exports)\n")
+## =========================
+## CHUNK 6: Outputs (full DE + target genes + exports)
+## =========================
+
+stopifnot(exists("qlf"), exists("target_genes"))
+
+# 1) Full DE table
+de_all <- topTags(qlf, n = Inf)$table
+de_all <- de_all %>%
+  tibble::rownames_to_column("SYMBOL") %>%
+  as.data.frame()
+
+cat("Full DE table dims:\n")
+print(dim(de_all))
+cat("\nFull DE table columns:\n")
+print(colnames(de_all))
+
+cat("\nPreview full DE table (top 5 rows):\n")
+print(head(de_all, 5))
+
+# 2) Build target-gene table with alias handling
+# Alias mapping discovered:
+alias_map_targets <- data.frame(
+  requested = c("CGB4", "CGB6"),
+  used_symbol = c("LHB", "CGB7"),
+  note = c("Alias in org.Hs.eg.db: CGB4 -> LHB", "Alias in org.Hs.eg.db: CGB6 -> CGB7"),
+  stringsAsFactors = FALSE
+)
+
+# Non-recognized targets (neither SYMBOL nor ALIAS):
+not_found_targets <- c("CPHA2", "CPHB5")
+
+# The "direct" targets that exist as SYMBOL in results:
+direct_targets <- setdiff(target_genes, c(alias_map_targets$requested, not_found_targets))
+
+target_rows_direct <- de_all %>%
+  dplyr::filter(SYMBOL %in% direct_targets) %>%
+  dplyr::mutate(requested = SYMBOL,
+                note = "Direct SYMBOL")
+
+target_rows_alias <- de_all %>%
+  dplyr::filter(SYMBOL %in% alias_map_targets$used_symbol) %>%
+  dplyr::left_join(alias_map_targets, by = c("SYMBOL" = "used_symbol")) %>%
+  dplyr::mutate(note = paste0(note, " (reported under SYMBOL=", SYMBOL, ")"))
+
+# For not-found targets: create empty rows for reporting clarity
+target_rows_missing <- data.frame(
+  SYMBOL = NA,
+  logFC = NA,
+  logCPM = NA,
+  F = NA,
+  PValue = NA,
+  FDR = NA,
+  requested = not_found_targets,
+  note = "Not found as SYMBOL/ALIAS in org.Hs.eg.db",
+  stringsAsFactors = FALSE
+)
+
+targets_table <- dplyr::bind_rows(
+  target_rows_direct %>% dplyr::select(SYMBOL, logFC, logCPM, PValue, FDR, requested, note),
+  target_rows_alias  %>% dplyr::select(SYMBOL, logFC, logCPM, PValue, FDR, requested, note),
+  target_rows_missing %>% dplyr::select(SYMBOL, logFC, logCPM, PValue, FDR, requested, note)
+) %>%
+  dplyr::mutate(Direction = dplyr::case_when(
+    is.na(logFC) ~ NA_character_,
+    logFC > 0 ~ "Up (Group1_mut > Group2_ctrl)",
+    logFC < 0 ~ "Down (Group1_mut < Group2_ctrl)",
+    TRUE ~ "No change"
+  )) %>%
+  dplyr::arrange(requested)
+
+cat("\nTarget-gene table dims:\n")
+print(dim(targets_table))
+cat("\nTarget-gene table:\n")
+print(targets_table)
+
+# 3) Summary
+sig_all <- de_all %>% dplyr::filter(FDR < 0.05)
+cat("\n=== DE SUMMARY ===\n")
+cat("Samples Group1_mut:", sum(final_group == "Group1_mut"), "\n")
+cat("Samples Group2_ctrl:", sum(final_group == "Group2_ctrl"), "\n")
+cat("Genes tested (after filterByExpr):", nrow(de_all), "\n")
+cat("Significant genes (FDR < 0.05):", nrow(sig_all), "\n")
+
+# Target significance summary (exclude the not-found rows)
+target_tested <- targets_table %>% dplyr::filter(!is.na(FDR))
+cat("Target genes with results available:", nrow(target_tested), "\n")
+cat("Significant target genes (FDR < 0.05):", sum(target_tested$FDR < 0.05), "\n")
+
+cat("\nSignificant targets (FDR < 0.05):\n")
+print(target_tested %>% dplyr::filter(FDR < 0.05) %>% dplyr::select(requested, SYMBOL, logFC, logCPM, PValue, FDR, Direction, note))
+
+cat("\nNon-significant targets:\n")
+print(target_tested %>% dplyr::filter(FDR >= 0.05) %>% dplyr::select(requested, SYMBOL, logFC, logCPM, PValue, FDR, Direction, note))
+
+# 4) Export CSVs
+write.csv(de_all, "DE_full_edgeR_QLF_all_genes.csv", row.names = FALSE)
+write.csv(targets_table, "DE_target_genes_edgeR_QLF.csv", row.names = FALSE)
+
+cat("\nWrote files:\n")
+print(file.info(c("DE_full_edgeR_QLF_all_genes.csv", "DE_target_genes_edgeR_QLF.csv"))[, c("size", "mtime")])
